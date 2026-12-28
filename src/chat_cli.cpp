@@ -458,6 +458,18 @@ std::optional<ChatSession> read_session_file(const std::filesystem::path& path) 
     return s;
 }
 
+std::filesystem::path default_sessions_dir() {
+#ifdef _WIN32
+    if (const auto local = _wgetenv(L"LOCALAPPDATA"); local && std::filesystem::path(local).is_absolute())
+        return std::filesystem::path(local) / L"Ember" / L"sessions";
+    if (const auto profile = _wgetenv(L"USERPROFILE"); profile && std::filesystem::path(profile).is_absolute())
+        return std::filesystem::path(profile) / L"AppData" / L"Local" / L"Ember" / L"sessions";
+    throw std::runtime_error("Cannot locate your Windows profile. Specify --sessions-dir=DIR.");
+#else
+    return ".pocketforge/sessions";
+#endif
+}
+
 std::vector<ChatSession> load_all_sessions(const std::filesystem::path& dir) {
     std::vector<ChatSession> sessions;
     std::error_code ec;
@@ -1804,6 +1816,7 @@ void run_chat_cli(const ChatCliConfig& initial_cfg, std::atomic_bool& cancel_req
     st.init();
 
     ChatCliConfig cfg = initial_cfg;
+    if (cfg.sessions_dir.empty()) cfg.sessions_dir = default_sessions_dir();
     if (st.interactive_tui)
         std::cout << st.accent_bold() << "  Ember" << st.reset() << "  Loading model…\n" << std::flush;
     const auto setup_start = Clock::now();

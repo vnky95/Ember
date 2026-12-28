@@ -161,7 +161,7 @@ ember repack "C:\Models\model.gguf" .\model.pforge
 
 ## Chat sessions and controls
 
-Sessions are stored in `.pocketforge\sessions` under the current working directory by default. Use `--sessions-dir=DIR` to choose a different location. Keep using the same sessions directory when resuming chats.
+On Windows, Ember stores chats in `%LOCALAPPDATA%\Ember\sessions` so you can resume them from any working directory. Use `--sessions-dir=DIR` to choose another location. To reopen earlier chats, launch Ember from the original working directory with `--sessions-dir=.pocketforge/sessions` and type `/chats`.
 
 Type `/help` in chat to see all available commands. Useful commands include:
 

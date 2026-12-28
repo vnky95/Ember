@@ -13,7 +13,7 @@ namespace pocketforge {
 struct ChatCliConfig {
     std::filesystem::path model_path;
     std::filesystem::path repacked_path;
-    std::filesystem::path sessions_dir = ".pocketforge/sessions";
+    std::filesystem::path sessions_dir; // Empty selects the platform default.
     std::size_t capacity = 2048;
     std::size_t max_new_tokens = 512;
     std::size_t chunk_size = 1;

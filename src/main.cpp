@@ -1111,7 +1111,7 @@ struct RunOptions {
     WorkerPlacement placement = WorkerPlacement::os;
     std::filesystem::path repacked_path;
     std::optional<std::size_t> session_id;
-    std::filesystem::path sessions_dir = ".pocketforge/sessions";
+    std::filesystem::path sessions_dir;
 };
 
 bool parse_run_options(int start, int argc, char** argv, RunOptions& opt, bool allow_chat) {
@@ -1289,7 +1289,7 @@ Commands
 
   Defaults     2048 context tokens, 512 new tokens per reply
   --session=N          Resume a saved session by ID
-  --sessions-dir=DIR   Store chats here (default .pocketforge/sessions)
+  --sessions-dir=DIR   Override chat storage (Windows: %LOCALAPPDATA%\Ember\sessions)
   --raw                Use plain text instead of ChatML
   --think, --no-think  Show or hide thinking (default hidden)
   --no-timing          Hide per-turn speed and latency
