@@ -2,13 +2,22 @@ param([switch]$PrefillCheck)
 $ErrorActionPreference = "Stop"
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $bin = "C:\msys64\ucrt64\bin"
-$compiler = @("g++.exe", "clang++.exe") |
-    ForEach-Object { Join-Path $bin $_ } |
-    Where-Object { Test-Path -LiteralPath $_ } |
-    Select-Object -First 1
-if (-not $compiler) {
-    $compiler = (Get-Command clang++ -ErrorAction Stop).Source
-    $bin = Split-Path -Parent $compiler
+$compiler = Join-Path $bin "g++.exe"
+if (-not (Test-Path -LiteralPath $compiler)) {
+    $gccOnPath = Get-Command g++ -ErrorAction SilentlyContinue
+    if ($gccOnPath) {
+        $compiler = $gccOnPath.Source
+        $bin = Split-Path -Parent $compiler
+    } else {
+        $clangInDefaultBin = Join-Path $bin "clang++.exe"
+        if (Test-Path -LiteralPath $clangInDefaultBin) {
+            $compiler = $clangInDefaultBin
+        } else {
+            $clangOnPath = Get-Command clang++ -ErrorAction Stop
+            $compiler = $clangOnPath.Source
+            $bin = Split-Path -Parent $compiler
+        }
+    }
 }
 $buildDirectory = Join-Path $projectRoot "build"
 $tempDirectory = Join-Path $env:TEMP "ember-build"
