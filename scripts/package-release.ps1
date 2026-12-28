@@ -15,6 +15,7 @@ $staging = Join-Path ([IO.Path]::GetTempPath()) ("EmberPackage-" + [Guid]::NewGu
 New-Item -ItemType Directory -Path $staging | Out-Null
 try {
     Copy-Item -LiteralPath $releaseExe -Destination (Join-Path $staging "ember.exe")
+    Copy-Item -LiteralPath (Join-Path $projectRoot "install.ps1") -Destination $staging
     Copy-Item -LiteralPath (Join-Path $projectRoot "Install-Ember.ps1") -Destination $staging
     Copy-Item -LiteralPath (Join-Path $projectRoot "Uninstall-Ember.ps1") -Destination $staging
     Copy-Item -LiteralPath (Join-Path $projectRoot "Install Ember.cmd") -Destination $staging

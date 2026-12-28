@@ -32,6 +32,12 @@ try {
     $env:TEMP = $tempDirectory
     $env:TMP = $tempDirectory
     $flags = @("-std=c++20", "-O3", "-Wall", "-Wextra", "-Wpedantic", "-static", "-I", "include")
+    if ($env:GITHUB_REF_TYPE -eq "tag") {
+        if ($env:GITHUB_REF_NAME -cnotmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+            throw "Expected a release tag like v0.1.1"
+        }
+        $flags += "-DEMBER_VERSION=$($env:GITHUB_REF_NAME.Substring(1))"
+    }
     if ($PrefillCheck) {
         $output = Join-Path $buildDirectory "check_prefill.exe"
         $object = Join-Path $tempDirectory "prefill_q6k.o"

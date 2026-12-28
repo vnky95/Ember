@@ -1,6 +1,9 @@
 $ErrorActionPreference = "Stop"
 
 $installDirectory = Join-Path $env:LOCALAPPDATA "Programs\Ember"
+foreach ($file in "install.ps1", "latest.txt") {
+    Remove-Item -LiteralPath (Join-Path $installDirectory $file) -Force -ErrorAction SilentlyContinue
+}
 $installedExe = Join-Path $installDirectory "ember.exe"
 if (Test-Path -LiteralPath $installedExe) {
     Remove-Item -LiteralPath $installedExe -Force

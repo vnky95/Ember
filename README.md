@@ -20,17 +20,17 @@ Ember implements **compatible Qwen2 text GGUF layouts** and the **Qwen3.5 4B tex
 
 ## Install on Windows
 
-After the repository is public, the full install is available from PowerShell with:
+Run this command in PowerShell to install the latest Windows release.
 
 ```powershell
 irm https://raw.githubusercontent.com/vnky95/Ember/main/install.ps1 | iex
 ```
 
-The bootstrap downloads the latest Windows ZIP and its SHA-256 file, verifies the archive, then runs the existing per-user installer. It does not require administrator access. **The repository is currently private, so this one-line command will not be reachable by other users until the repository is made public.**
+The bootstrap downloads the latest Windows ZIP and its SHA-256 file, verifies the archive, then runs the existing per-user installer. It does not require administrator access.
 
 You can also install manually:
 
-1. Open the [Ember v0.1.0 release](https://github.com/vnky95/Ember/releases/tag/v0.1.0).
+1. Open the [latest Ember release](https://github.com/vnky95/Ember/releases/latest).
 2. Download `Ember-win-x64.zip` and extract it.
 3. Double-click **Install Ember.cmd**.
 4. Open a new PowerShell window and start a chat:
@@ -48,6 +48,14 @@ You can also install manually:
 The installer puts Ember under `%LOCALAPPDATA%\Programs\Ember` and adds that folder to your **user** PATH. It does not require administrator access. Open a new terminal after installation so it picks up the updated PATH. The extracted package includes an uninstaller.
 
 **Model files are separate.** Download a compatible GGUF from its publisher, keep it wherever you like, and follow that model's license. Ember does not bundle or fetch model weights.
+
+## Updating Ember
+
+Run `ember --version` to see your installed version. If you have v0.1.0, close Ember and run the installation command above once after v0.1.1 is published.
+
+Starting with v0.1.1, installed Windows copies check GitHub Releases in the background when you open an interactive chat. If a newer version is available, a line above the prompt suggests `/update`. An offline check fails quietly. To skip automatic checks, set `$env:EMBER_NO_UPDATE_CHECK = '1'` before launching Ember.
+
+Type `/update` in chat to check manually and install a newer release. Close any other Ember windows first. Ember saves the session, verifies the ZIP against its SHA-256 checksum, then closes so the updater can replace the executable. Once the updater finishes, start Ember again and use `/chats` to resume. Models and chat history stay in place.
 
 ## Build from source
 

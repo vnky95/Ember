@@ -1,3 +1,4 @@
+#include "pocketforge/version.hpp"
 #include "pocketforge/chat_cli.hpp"
 
 #include "pocketforge/generation.hpp"
@@ -567,7 +568,7 @@ struct SlashCommandDef {
     bool requires_arg;
 };
 
-constexpr std::array<SlashCommandDef, 19> kSlashCommands{{
+constexpr std::array<SlashCommandDef, 20> kSlashCommands{{
     {"/chats",      "/sessions", "List saved chat sessions",                           false, false},
     {"/chunk",      "",          "Set prefill chunk size (1..64)",                     true,  true},
     {"/clear",      "/reset",    "Clear active chat and reset context window",         false, false},
@@ -586,6 +587,7 @@ constexpr std::array<SlashCommandDef, 19> kSlashCommands{{
     {"/system",     "",          "View, set, or clear system prompt ([text|off])",     true,  false},
     {"/think",      "",          "Toggle <think> reasoning display ([on|off], ctrl+t)", true,  false},
     {"/timing",     "",          "Toggle per-turn speed metrics footer (on | off)",    true,  true},
+    {"/update",     "",          "Check for updates and install the latest Ember",      false, false},
     {"/workers",    "",          "Switch worker thread count live (1..16)",            true,  true},
 }};
 
@@ -669,8 +671,91 @@ std::vector<SuggestionItem> build_suggestions(std::string_view input,
 }
 
 // Windows console input and synchronized VT frames, with a plain text fallback.
+#ifdef _WIN32
+// Use only the installed helper, never a script from the user's working directory.
+class ReleaseCheck {
+    std::filesystem::path directory_;
+    HANDLE pending_ = nullptr;
+
+    HANDLE launch(bool check_only) const {
+        wchar_t system[MAX_PATH];
+        const auto size = GetSystemDirectoryW(system, MAX_PATH);
+        if (!size || size >= MAX_PATH) return nullptr;
+        const auto shell = std::filesystem::path(system) / L"WindowsPowerShell\\v1.0\\powershell.exe";
+        auto command = L"\"" + shell.wstring() +
+            L"\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
+            (directory_ / L"install.ps1").wstring() + L"\" -CurrentVersion ";
+        command += std::filesystem::path(ember_version).wstring();
+        command += check_only ? L" -CheckOnly" : L" -ParentId " + std::to_wstring(GetCurrentProcessId());
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION child{};
+        if (!CreateProcessW(shell.c_str(), command.data(), nullptr, nullptr, FALSE,
+                            check_only ? CREATE_NO_WINDOW : 0, nullptr, directory_.c_str(), &startup, &child))
+            return nullptr;
+        CloseHandle(child.hThread);
+        return child.hProcess;
+    }
+
+public:
+    std::string available;
+
+    void start() {
+        const auto local = _wgetenv(L"LOCALAPPDATA");
+        if (!local || !*local) return;
+        const auto dir = std::filesystem::path(local) / L"Programs\\Ember";
+        wchar_t exe[32768];
+        const auto size = GetModuleFileNameW(nullptr, exe, 32768);
+        std::error_code error;
+        if (!size || size >= 32768 || !std::filesystem::equivalent(exe, dir / L"ember.exe", error) ||
+            !std::filesystem::is_regular_file(dir / L"install.ps1", error)) return;
+        directory_ = dir;
+        if (!std::getenv("EMBER_NO_UPDATE_CHECK")) pending_ = launch(true);
+    }
+
+    ~ReleaseCheck() { if (pending_) CloseHandle(pending_); }
+
+    bool completed(HANDLE input) {
+        if (!pending_) return false;
+        HANDLE events[]{pending_, input};
+        if (WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0) return false;
+        DWORD result = 1;
+        GetExitCodeProcess(pending_, &result);
+        CloseHandle(pending_);
+        pending_ = nullptr;
+        if (result == 10) {
+            std::string tag;
+            std::ifstream file(directory_ / L"latest.txt");
+            if (file >> std::setw(33) >> tag && tag.size() <= 32 &&
+                tag.find_first_not_of("0123456789.") == std::string::npos) available = tag;
+        }
+        return true;
+    }
+
+    bool installed() const { return !directory_.empty(); }
+
+    DWORD install() {
+        if (pending_) {
+            CloseHandle(pending_);
+            pending_ = nullptr;
+        }
+        const auto process = launch(false);
+        if (!process) return 1;
+        DWORD result = 1;
+        WaitForSingleObject(process, INFINITE);
+        GetExitCodeProcess(process, &result);
+        CloseHandle(process);
+        if (result == 0) available.clear();
+        return result;
+    }
+};
+#endif
+
 class ChatTerminal {
 public:
+#ifdef _WIN32
+    ReleaseCheck updates;
+#endif
     ChatTerminal(const TerminalStyle& style, ChatCliConfig& cfg,
            const std::vector<ChatSession>& sessions, std::size_t& active_idx,
            const DecoderEngine& decoder, bool chatml)
@@ -678,6 +763,7 @@ public:
 #ifdef _WIN32
         if (interactive()) {
             HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+            updates.start();
             if (hIn != INVALID_HANDLE_VALUE && GetConsoleMode(hIn, &orig_in_mode_) != 0) {
                 have_orig_in_mode_ = true;
                 DWORD m = orig_in_mode_;
@@ -799,6 +885,7 @@ public:
                 << st_.flame() << "    ▄  ██▄      " << st_.reset();
         }
         out << st_.accent_bold() << elide("Ember", room) << st_.reset();
+        if (room >= 26) out << st_.dim() << " v" << ember_version << st_.reset();
         if (room >= 15) out << st_.green() << "   ● ready" << st_.reset();
         out << '\n';
         if (logo) out << st_.flame() << "    ██" << st_.accent() << "███" << st_.flame() << "█▄ ▄   " << st_.reset();
@@ -984,6 +1071,10 @@ public:
         refresh();
 
         for (;;) {
+            if (updates.completed(hIn)) {
+                refresh();
+                continue;
+            }
             INPUT_RECORD rec{};
             DWORD read_count = 0;
             if (!ReadConsoleInputW(hIn, &rec, 1, &read_count) || read_count == 0) {
@@ -1379,6 +1470,15 @@ private:
         const auto width = std::max<std::size_t>(2, term_cols()) - 1;
         const auto rows = term_rows();
         std::vector<DockLine> lines;
+#ifdef _WIN32
+        if (rows >= 6 && width >= 7 && !updates.available.empty()) {
+            auto tail = " to upgrade to Ember " + updates.available;
+            if (tail.size() + 7 > width) tail = " to v" + updates.available;
+            if (tail.size() + 7 > width) tail.clear();
+            lines.push_back({std::string(st_.accent_bold()) + "/update" + st_.dim() + tail + st_.reset(),
+                             7 + tail.size()});
+        }
+#endif
         if (rows >= 3) lines.push_back(session_line(width));
 
         // Keep the insertion point on screen without slicing a multibyte character.
@@ -1818,6 +1918,27 @@ void run_chat_cli(const ChatCliConfig& initial_cfg, std::atomic_bool& cancel_req
             if (cmd == "/exit" || cmd == "/quit") {
                 save_active();
                 break;
+            }
+            if (cmd == "/update") {
+#ifdef _WIN32
+                if (!arg.empty()) {
+                    tui.print_permanent("Usage: /update\n");
+                } else if (!tui.interactive() || !tui.updates.installed()) {
+                    tui.print_permanent("Use /update in an interactive chat with the installed Windows CLI.\n");
+                } else if (save_active()) {
+                    tui.print_permanent("Checking for updates to Ember " + std::string(ember_version) + "...\n");
+                    const auto result = tui.updates.install();
+                    if (result == 11) {
+                        tui.print_permanent("Chat saved. Closing Ember to finish installation in the updater window.\n");
+                        break;
+                    }
+                    tui.print_permanent(result == 0 ? "Ember is up to date.\n" :
+                        "Update failed. Your current installation is unchanged. Try /update again later.\n");
+                }
+#else
+                tui.print_permanent("Updates are available for the Windows installation only.\n");
+#endif
+                continue;
             }
             if (cmd == "/help") {
                 tui.print_permanent(build_help_text(st));

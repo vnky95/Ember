@@ -1,3 +1,4 @@
+#include "pocketforge/version.hpp"
 #include "pocketforge/cpu_features.hpp"
 #include "pocketforge/dense.hpp"
 #include "pocketforge/q6k.hpp"
@@ -1225,6 +1226,7 @@ Commands
 
   ember <command> --help    Usage and options
   ember help tools          Diagnostics and benchmarks
+  ember --version           Show installed version
   ember cpu                 CPU features and scalar check
 )";
         return;
@@ -1364,6 +1366,10 @@ int main(int argc, char** argv) {
 #else
     std::signal(SIGINT, request_cancel);
 #endif
+    if (argc == 2 && argv[1] == "--version"sv) {
+        std::cout << "Ember " << pocketforge::ember_version << '\n';
+        return 0;
+    }
     if (argc == 1 || (argc == 2 && (argv[1] == "--help"sv || argv[1] == "-h"sv || argv[1] == "help"sv))) {
         print_usage(std::cout);
         return 0;
