@@ -51,11 +51,21 @@ The installer puts Ember under `%LOCALAPPDATA%\Programs\Ember` and adds that fol
 
 ## Updating Ember
 
-Run `ember --version` to see your installed version. If you have v0.1.0, close Ember and run the installation command above once after v0.1.1 is published.
+Run `ember --version` to see your installed version. If you have v0.1.0, close Ember and run the installation command above once to install the updater.
 
 Starting with v0.1.1, installed Windows copies check GitHub Releases in the background when you open an interactive chat. If a newer version is available, a line above the prompt suggests `/update`. An offline check fails quietly. To skip automatic checks, set `$env:EMBER_NO_UPDATE_CHECK = '1'` before launching Ember.
 
 Type `/update` in chat to check manually and install a newer release. Close any other Ember windows first. Ember saves the session, verifies the ZIP against its SHA-256 checksum, then closes so the updater can replace the executable. Once the updater finishes, start Ember again and use `/chats` to resume. Models and chat history stay in place.
+
+## Uninstall
+
+Run this from PowerShell or Command Prompt:
+
+```powershell
+ember uninstall
+```
+
+Ember opens the uninstaller, removes its installed program files and user PATH entry, then leaves model files and saved chats in place. Close other Ember windows before running the command. A development build outside the per-user installation folder cannot uninstall the installed copy.
 
 ## Build from source
 

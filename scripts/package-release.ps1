@@ -41,8 +41,9 @@ to your user PATH. It needs no administrator access. Your model stays in its
 current folder. Download a compatible GGUF from its publisher and follow its
 model license. Ember does not download or bundle model weights.
 
-Use / for chat commands and ? for keyboard shortcuts. The uninstall script
-is included in the package.
+Use / for chat commands and ? for keyboard shortcuts. Type `ember uninstall`
+in PowerShell or Command Prompt to remove Ember. Close other Ember windows
+first. Model files and saved chats remain in place.
 '@
     Set-Content -LiteralPath (Join-Path $staging "README.txt") -Value $guide -Encoding utf8
     Copy-Item -LiteralPath (Join-Path $projectRoot "licenses") -Destination $staging -Recurse

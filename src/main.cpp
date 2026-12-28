@@ -13,6 +13,7 @@
 #include <chrono>
 #include <csignal>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <iostream>
@@ -53,6 +54,54 @@ BOOL WINAPI handle_console_control(DWORD signal) {
         return TRUE;
     }
     return FALSE;
+}
+
+int uninstall_installed_copy() {
+    const auto local = _wgetenv(L"LOCALAPPDATA");
+    if (!local || !*local) {
+        std::cerr << "Cannot locate the per-user Ember installation.\n";
+        return 1;
+    }
+    const auto directory = std::filesystem::path(local) / L"Programs" / L"Ember";
+    wchar_t executable[32768];
+    const auto executable_size = GetModuleFileNameW(nullptr, executable, 32768);
+    std::error_code error;
+    if (!executable_size || executable_size >= 32768 ||
+        !std::filesystem::equivalent(executable, directory / L"ember.exe", error) ||
+        !std::filesystem::is_regular_file(directory / L"Uninstall-Ember.ps1", error)) {
+        std::cerr << "This Ember copy is not installed in your user Programs folder.\n"
+                     "Install Ember with the PowerShell installer before using ember uninstall.\n";
+        return 1;
+    }
+
+    wchar_t system[MAX_PATH];
+    const auto system_size = GetSystemDirectoryW(system, MAX_PATH);
+    if (!system_size || system_size >= MAX_PATH) {
+        std::cerr << "Cannot locate Windows PowerShell.\n";
+        return 1;
+    }
+    const auto shell = std::filesystem::path(system) / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+    wchar_t temporary_directory[MAX_PATH];
+    const auto temporary_size = GetTempPathW(MAX_PATH, temporary_directory);
+    if (!temporary_size || temporary_size >= MAX_PATH) {
+        std::cerr << "Cannot locate the Windows temporary directory.\n";
+        return 1;
+    }
+    auto command = L"\"" + shell.wstring() + L"\" -NoLogo -NoProfile -ExecutionPolicy Bypass -File \"" +
+        (directory / L"Uninstall-Ember.ps1").wstring() + L"\" -WaitForEmber " +
+        std::to_wstring(GetCurrentProcessId());
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    if (!CreateProcessW(shell.c_str(), command.data(), nullptr, nullptr, FALSE,
+                        CREATE_NEW_CONSOLE, nullptr, temporary_directory, &startup, &child)) {
+        std::cerr << "Could not start the Ember uninstaller. Windows error " << GetLastError() << ".\n";
+        return 1;
+    }
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+    std::cout << "The Ember uninstaller will finish after this command exits.\n";
+    return 0;
 }
 #endif
 
@@ -1216,6 +1265,7 @@ void print_usage(std::ostream& out, std::string_view topic = {}) {
   ember "C:\path to your model.gguf" --fast
   ember chat model.gguf --fast
   ember generate model.gguf prompt.txt 2048 128 --fast
+  ember uninstall
 
 Commands
   chat       Start a conversation or resume a saved session
@@ -1223,6 +1273,7 @@ Commands
   inspect    Read model metadata and tensor layouts
   tokenize   Show token IDs for a UTF-8 file
   repack     Create a .pforge sidecar for a model
+  uninstall  Remove the per-user Ember installation
 
   ember <command> --help    Usage and options
   ember help tools          Diagnostics and benchmarks
@@ -1369,6 +1420,18 @@ int main(int argc, char** argv) {
     if (argc == 2 && argv[1] == "--version"sv) {
         std::cout << "Ember " << pocketforge::ember_version << '\n';
         return 0;
+    }
+    if (argc >= 2 && argv[1] == "uninstall"sv) {
+        if (argc != 2) {
+            std::cerr << "Usage: ember uninstall\n";
+            return 2;
+        }
+#ifdef _WIN32
+        return uninstall_installed_copy();
+#else
+        std::cerr << "The Ember uninstaller is available for Windows installations.\n";
+        return 2;
+#endif
     }
     if (argc == 1 || (argc == 2 && (argv[1] == "--help"sv || argv[1] == "-h"sv || argv[1] == "help"sv))) {
         print_usage(std::cout);
