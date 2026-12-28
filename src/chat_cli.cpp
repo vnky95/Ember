@@ -603,15 +603,16 @@ constexpr std::array<SlashCommandDef, 20> kSlashCommands{{
     {"/workers",    "",          "Switch worker thread count live (1..16)",            true,  true},
 }};
 
-constexpr std::array<std::pair<std::string_view, std::string_view>, 10> kKeys{{
+constexpr std::array<std::pair<std::string_view, std::string_view>, 11> kKeys{{
+    {"Alt+Enter", "New line (also Shift+Enter or Ctrl+J). Enter sends"},
     {"/", "Browse commands and arguments"},
     {"Tab", "Complete the selected item"},
-    {"Up / Down", "Select an item or recall input"},
+    {"Up / Down", "Move between lines, items or history"},
     {"Esc", "Dismiss, clear input or stop generation"},
     {"Ctrl+T", "Show or hide thinking live"},
     {"Shift+Tab", "Cycle CPU placement"},
     {"Ctrl+L", "Redraw the screen"},
-    {"Ctrl+V", "Paste as a single line"},
+    {"Ctrl+V", "Paste text with line breaks"},
     {"Ctrl+C", "Cancel or quit at an empty prompt"},
     {"Ctrl+D", "Save and exit at an empty prompt"},
 }};
@@ -626,7 +627,7 @@ std::vector<SuggestionItem> build_suggestions(std::string_view input,
                                               const std::vector<ChatSession>& sessions,
                                               std::size_t active_idx) {
     std::vector<SuggestionItem> out;
-    if (input.empty() || input.front() != '/') return out;
+    if (input.empty() || input.front() != '/' || input.find('\n') != std::string_view::npos) return out;
 
     const auto sp = input.find(' ');
     if (sp == std::string_view::npos) {
@@ -1215,6 +1216,14 @@ public:
                 continue;
             }
 
+            if ((vk == VK_RETURN && (shift || alt)) || (ctrl && vk == 'J') || ke.uChar.UnicodeChar == L'\n') {
+                buf.insert(cursor, 1, '\n');
+                ++cursor;
+                popup_dismissed = true;
+                selected_idx = 0;
+                refresh();
+                continue;
+            }
             if (vk == VK_RETURN) {
                 // Enter submits a typed value verbatim. Only explicit navigation selects an alternative.
                 if (!sugs.empty() && (buf.find(' ') == std::string::npos || picked)) {
@@ -1240,6 +1249,23 @@ public:
                 return ReadAction::submit_line;
             }
 
+            if ((vk == VK_UP || vk == VK_DOWN) && sugs.empty()) {
+                const bool up = vk == VK_UP;
+                if (up ? input_row_ > 0 : input_row_ + 1 < input_rows_.size()) {
+                    const auto& row = input_rows_[input_row_];
+                    const auto index = up ? input_row_ - 1 : input_row_ + 1;
+                    const auto& target = input_rows_[index];
+                    const auto col = display_cols(std::string_view(buf).substr(row.start, cursor - row.start));
+                    cursor = target.start + utf8_truncate_cols(
+                        std::string_view(buf).substr(target.start, target.length), col).size();
+                    // A soft wrap shares its end offset with the next row.
+                    if (cursor > target.start && index + 1 < input_rows_.size() &&
+                        cursor == input_rows_[index + 1].start)
+                        cursor = utf8_prev_boundary(buf, cursor);
+                    refresh();
+                    continue;
+                }
+            }
             if (vk == VK_UP) {
                 if (!sugs.empty()) {
                     navigated = true;
@@ -1342,7 +1368,17 @@ public:
                             if (bytes > 1) {
                                 std::string pasted(static_cast<std::size_t>(bytes - 1), '\0');
                                 WideCharToMultiByte(CP_UTF8, 0, wtext, lstrlenW(wtext), pasted.data(), bytes - 1, nullptr, nullptr);
-                                pasted = terminal_text(pasted);
+                                std::size_t n = 0;
+                                for (std::size_t i = 0; i < pasted.size(); ++i) {
+                                    char ch = pasted[i];
+                                    if (ch == '\r') {
+                                        if (i + 1 < pasted.size() && pasted[i + 1] == '\n') ++i;
+                                        ch = '\n';
+                                    }
+                                    pasted[n++] = ch == '\t' ? ' ' : ch;
+                                }
+                                pasted.resize(n);
+                                pasted = terminal_text(pasted, true);
                                 buf.insert(cursor, pasted);
                                 cursor += pasted.size();
                                 popup_dismissed = false;
@@ -1402,6 +1438,40 @@ public:
     }
 
 private:
+    struct InputRow { std::size_t start, length; };
+    std::vector<InputRow> input_rows_;
+    std::size_t input_row_ = 0;
+
+    void layout_input(std::string_view buf, std::size_t cursor, std::size_t room) {
+        input_rows_.clear();
+        std::size_t start = 0, used = 0;
+        auto finish = [&](std::size_t end) {
+            if (start <= cursor) input_row_ = input_rows_.size();
+            input_rows_.push_back({start, end - start});
+            used = 0;
+        };
+        for (std::size_t i = 0; i < buf.size();) {
+            const auto next = utf8_next_boundary(buf, i);
+            if (buf[i] == '\n') {
+                finish(i);
+                start = next;
+            } else {
+                const auto cells = cell_width(buf.substr(i, next - i));
+                if (used && used + cells > room) {
+                    finish(i);
+                    start = i;
+                }
+                used += cells;
+            }
+            i = next;
+        }
+        if (used >= room) {
+            finish(buf.size());
+            start = buf.size();
+        }
+        finish(buf.size());
+    }
+
     struct DockLine {
         std::string text;
         std::size_t cols = 0;
@@ -1493,27 +1563,28 @@ private:
 #endif
         if (rows >= 3) lines.push_back(session_line(width));
 
-        // Keep the insertion point on screen without slicing a multibyte character.
+        // Only the display wraps. Explicit newlines stay in the submitted buffer.
         const auto margin = message_margin(width + 1);
-        const std::string prefix = margin ? std::string(prompt_prefix) : "";
         const auto room = margin ? width + 1 - 2 * margin : width;
-        std::size_t start = cursor, offset = 0;
-        while (start > 0) {
-            const auto prev = utf8_prev_boundary(buf, start);
-            const auto cells = cell_width(buf.substr(prev, start - prev));
-            if (offset + cells >= room) break;
-            start = prev;
-            offset += cells;
+        layout_input(buf, cursor, room);
+        const auto reserved = lines.size() + 2;
+        const auto height = std::min(input_rows_.size(), rows > reserved ? rows - reserved : std::size_t{1});
+        const auto top = std::min(input_rows_.size() - height, input_row_ > height / 2 ? input_row_ - height / 2 : 0);
+        const auto prompt_row = lines.size() + input_row_ - top;
+        const auto start = input_rows_[input_row_].start;
+        const auto cursor_x = margin + display_cols(buf.substr(start, cursor - start));
+        for (auto i = top; i < top + height; ++i) {
+            const auto& row = input_rows_[i];
+            const auto prefix = margin && i == 0 ? std::string(prompt_prefix) : std::string(margin, ' ');
+            const auto visible = buf.empty() ? elide(show_placeholder ? "Ask a question…" : "Message…", room)
+                                             : std::string(buf.substr(row.start, row.length));
+            lines.push_back({std::string(st_.accent_bold()) + prefix + st_.reset() +
+                             (buf.empty() ? st_.dim() : "") + visible + st_.reset(),
+                             margin + display_cols(visible)});
         }
-        const auto cursor_x = margin + offset;
-        const auto prompt_row = lines.size();
-        const auto visible = buf.empty() ? elide(show_placeholder ? "Ask a question…" : "Message…", room)
-                                         : utf8_truncate_cols(buf.substr(start), room);
-        lines.push_back({std::string(st_.accent_bold()) + prefix + st_.reset() +
-                         (buf.empty() ? st_.dim() : "") + visible + st_.reset(),
-                         margin + display_cols(visible)});
         const auto available = rows > lines.size() + 2 ? rows - lines.size() - 2 : 0;
         std::string hint = width >= 57 ? "  / commands   ? shortcuts" : "/ cmds  ? keys";
+        if (!buf.empty() && width >= 60) hint = "  Enter send   Alt+Enter new line";
         if ((shortcuts_open || !sugs.empty()) && available >= 2) {
             const bool keys = shortcuts_open && !shortcuts_tab;
             const auto count = shortcuts_open ? (keys ? kKeys.size() : kSlashCommands.size()) : sugs.size();
@@ -1919,11 +1990,11 @@ void run_chat_cli(const ChatCliConfig& initial_cfg, std::atomic_bool& cancel_req
         }
         if (act == ChatTerminal::ReadAction::cycle_placement) continue;
 
-        const std::string trimmed = trim_copy(terminal_text(line));
+        const std::string trimmed = trim_copy(terminal_text(line, true));
         if (trimmed.empty()) continue;
         first_prompt = false;
 
-        if (trimmed.front() == '/') {
+        if (trimmed.front() == '/' && trimmed.find('\n') == std::string::npos) {
             const auto sp = trimmed.find(' ');
             const std::string cmd = to_lower_ascii(sp == std::string::npos ? trimmed : trimmed.substr(0, sp));
             const std::string arg = sp == std::string::npos ? std::string{} : trim_copy(trimmed.substr(sp + 1));

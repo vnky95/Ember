@@ -161,6 +161,8 @@ ember repack "C:\Models\model.gguf" .\model.pforge
 
 ## Chat sessions and controls
 
+Long prompts wrap as you type. Press **Alt+Enter** to insert a line break or **Enter** to send the entire draft. **Shift+Enter** and **Ctrl+J** also work when your terminal passes those shortcuts through. Use **Up** and **Down** to move between rows. At the first or last row, those keys browse input history.
+
 On Windows, Ember stores chats in `%LOCALAPPDATA%\Ember\sessions` so you can resume them from any working directory. Use `--sessions-dir=DIR` to choose another location. To reopen earlier chats, launch Ember from the original working directory with `--sessions-dir=.pocketforge/sessions` and type `/chats`.
 
 Type `/help` in chat to see all available commands. Useful commands include:
