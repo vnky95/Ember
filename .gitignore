@@ -1,0 +1,11 @@
+*.md
+/docs/
+*.html
+*.csv
+*.gguf
+.pocketforge/
+build/
+out/
+.vs/
+.vscode/
+CMakeUserPresets.json
