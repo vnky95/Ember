@@ -20,6 +20,16 @@ Ember implements **compatible Qwen2 text GGUF layouts** and the **Qwen3.5 4B tex
 
 ## Install on Windows
 
+After the repository is public, the full install is available from PowerShell with:
+
+```powershell
+irm https://raw.githubusercontent.com/vnky95/Ember/main/install.ps1 | iex
+```
+
+The bootstrap downloads the latest Windows ZIP and its SHA-256 file, verifies the archive, then runs the existing per-user installer. It does not require administrator access. **The repository is currently private, so this one-line command will not be reachable by other users until the repository is made public.**
+
+You can also install manually:
+
 1. Open the [Ember v0.1.0 release](https://github.com/vnky95/Ember/releases/tag/v0.1.0).
 2. Download `Ember-win-x64.zip` and extract it.
 3. Double-click **Install Ember.cmd**.
