@@ -89,9 +89,9 @@ void decode_q5_0_block(const std::uint8_t* block, float* output);
 void decode_q5_1_block(const std::uint8_t* block, float* output);
 void decode_q8_0_block(const std::uint8_t* block, float* output);
 
-// Reads and decodes one row from a validated Q6_K tensor. Tensor dimensions use
-// GGUF order: the row width is shape[0] and rows are indexed by shape[1].
-std::array<float, 2560> read_qwen35_embedding(
+// Reads and decodes one row from Qwen3.5 token_embd.weight (Q4_K/Q5_K/Q6_K).
+// Tensor dimensions use GGUF order: row width is shape[0] and rows are indexed by shape[1].
+std::vector<float> read_qwen35_embedding(
     const std::filesystem::path& model_path, const Directory& directory,
     std::uint32_t token_id);
 

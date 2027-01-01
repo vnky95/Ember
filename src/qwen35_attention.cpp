@@ -95,16 +95,17 @@ void Qwen35Attention::stage_chunk(const std::filesystem::path& model, const Dire
     if (kernels.q4_q8k && kernels.q4 == MatvecKernel::avx2 &&
         rows.size() >= 2 && q4_q8k_avx2_available()) {
         constexpr std::size_t query_width = query_heads * head_width;
+        const std::size_t hidden = static_cast<std::size_t>(directory.integers.at("qwen35.embedding_length"));
         const auto epsilon = directory.floats.at("qwen35.attention.layer_norm_rms_epsilon");
         const std::size_t n = rows.size();
         thread_local std::vector<float> norm_scratch;
-        const auto norm_w = read_f32_span(model, directory, prefix + "attn_norm.weight", {Qwen35Layout::hidden}, norm_scratch);
+        const auto norm_w = read_f32_span(model, directory, prefix + "attn_norm.weight", {hidden}, norm_scratch);
         thread_local std::vector<Qwen35AttentionTrace> traces;
         traces.assign(n, {});
         std::vector<std::span<const float>> norm_in(n);
         std::vector<std::span<float>> q_out(n), k_out(n), v_out(n);
         for (std::size_t i = 0; i < n; ++i) {
-            traces[i].normalized.resize(Qwen35Layout::hidden);
+            traces[i].normalized.resize(hidden);
             rms_norm_f32(rows[i], traces[i].normalized, epsilon);
             multiply_f32(traces[i].normalized, norm_w, traces[i].normalized);
             traces[i].packed_qg.resize(2 * query_width);
@@ -138,7 +139,7 @@ void Qwen35Attention::stage_chunk(const std::filesystem::path& model, const Dire
         std::vector<std::span<float>> proj_out(n);
         for (std::size_t i = 0; i < n; ++i) {
             evaluate_row(model, directory, length_ + i, rows[i], kernels, &weights, &traces[i], true);
-            traces[i].projected.resize(Qwen35Layout::hidden);
+            traces[i].projected.resize(hidden);
             gated_in[i] = traces[i].gated;
             proj_out[i] = traces[i].projected;
             if (i + 1 < n) {
@@ -148,7 +149,7 @@ void Qwen35Attention::stage_chunk(const std::filesystem::path& model, const Dire
         }
         quantized_matvec_batch(weights.output, gated_in, proj_out, kernels);
         for (std::size_t i = 0; i < n; ++i) {
-            for (std::size_t j = 0; j < Qwen35Layout::hidden; ++j) {
+            for (std::size_t j = 0; j < hidden; ++j) {
                 rows[i][j] += traces[i].projected[j];
                 if (!std::isfinite(rows[i][j])) throw std::runtime_error("non-finite attention output");
             }
@@ -195,9 +196,9 @@ Qwen35AttentionTrace Qwen35Attention::evaluate_row(const std::filesystem::path& 
     MatvecKernels kernels, const ChunkWeights* chunk_weights, Qwen35AttentionTrace* precomputed,
     bool skip_output_projection) {
     const ChunkWeights* active_weights = chunk_weights ? chunk_weights : mapped_weights_.get();
-    constexpr auto hidden = Qwen35Layout::hidden;
-    if (residual.size() != hidden) throw std::invalid_argument("invalid attention residual width");
     if (!directory.layout_validated) Qwen35Layout::validate(directory);
+    const std::size_t hidden = static_cast<std::size_t>(directory.integers.at("qwen35.embedding_length"));
+    if (residual.size() != hidden) throw std::invalid_argument("invalid attention residual width");
     if (capacity_ > directory.integers.at("qwen35.context_length"))
         throw std::invalid_argument("attention capacity exceeds model context");
     const auto scaling = directory.strings.find("qwen35.rope.scaling.type");
@@ -358,9 +359,9 @@ void Qwen35Attention::evaluate_step(const std::filesystem::path& model_path,
     if (position != length_ || position >= capacity_)
         throw std::out_of_range("attention position must equal committed length and fit the cache");
     const ChunkWeights* active_weights = mapped_weights_.get();
-    constexpr auto hidden = Qwen35Layout::hidden;
-    if (residual.size() != hidden) throw std::invalid_argument("invalid attention residual width");
     if (!directory.layout_validated) Qwen35Layout::validate(directory);
+    const std::size_t hidden = static_cast<std::size_t>(directory.integers.at("qwen35.embedding_length"));
+    if (residual.size() != hidden) throw std::invalid_argument("invalid attention residual width");
     if (capacity_ > directory.integers.at("qwen35.context_length"))
         throw std::invalid_argument("attention capacity exceeds model context");
     const auto scaling = directory.strings.find("qwen35.rope.scaling.type");
@@ -376,10 +377,12 @@ void Qwen35Attention::evaluate_step(const std::filesystem::path& model_path,
     const float epsilon = directory.floats.at("qwen35.attention.layer_norm_rms_epsilon");
     constexpr std::size_t query_width = query_heads * head_width;
     thread_local std::vector<float> weight_scratch;
-    thread_local std::vector<float> normalized(hidden), packed_qg(2 * query_width);
+    thread_local std::vector<float> normalized, packed_qg(2 * query_width);
     thread_local std::vector<float> query(query_width), gate(query_width), key(row_width), value(row_width);
     thread_local std::vector<float> query_rot(query_width), key_rot(row_width);
-    thread_local std::vector<float> scores, probabilities, context(query_width), gated(query_width), projected(hidden);
+    thread_local std::vector<float> scores, probabilities, context(query_width), gated(query_width), projected;
+    normalized.resize(hidden);
+    projected.resize(hidden);
 
     const auto weight = [&](const char* suffix, std::size_t width) -> std::span<const float> {
         return read_f32_span(model_path, directory, prefix + suffix, {width}, weight_scratch);

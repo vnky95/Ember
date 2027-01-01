@@ -19,78 +19,93 @@ struct FfnWeights {
     const QuantizedMatrix* down = nullptr;
 };
 
-Qwen35FfnTrace prepare_ffn(const std::filesystem::path& model_path, const Directory& directory,
-    const std::string& prefix, std::span<const float> residual_input) {
-    if (residual_input.size() != Qwen35Layout::hidden)
-        throw std::invalid_argument("Qwen3.5 FFN input must match the hidden width");
-
-    std::vector<float> norm_scratch;
-    const auto norm_weight = read_f32_span(model_path, directory,
-        prefix + "post_attention_norm.weight", {Qwen35Layout::hidden}, norm_scratch);
-    Qwen35FfnTrace trace;
-    trace.normalized.resize(Qwen35Layout::hidden);
-    rms_norm_f32(residual_input, trace.normalized,
-        directory.floats.at("qwen35.attention.layer_norm_rms_epsilon"));
-    multiply_f32(trace.normalized, norm_weight, trace.normalized);
-    trace.gate.resize(Qwen35Layout::intermediate);
-    trace.up.resize(Qwen35Layout::intermediate);
-    return trace;
-}
-
-void ffn_project(const std::filesystem::path& model_path, const Directory& directory,
-    const std::string& prefix, const QuantizedMatrix* matrix, const char* suffix,
-    std::span<const float> input, std::span<float> output, MatvecKernels kernels) {
-    if (matrix)
-        quantized_matvec(*matrix, input, output, kernels);
-    else
-        quantized_matvec(model_path, directory, prefix + suffix, input, output, kernels);
-}
-
-void activate_ffn(Qwen35FfnTrace& trace) {
-    trace.activated.resize(Qwen35Layout::intermediate);
-    swiglu_f32(trace.gate, trace.up, trace.activated);
-    trace.down.resize(Qwen35Layout::hidden);
-}
-
-void add_ffn_residual(std::span<const float> residual_input, Qwen35FfnTrace& trace) {
-    trace.output.resize(Qwen35Layout::hidden);
-    for (std::size_t i = 0; i < trace.output.size(); ++i)
-        trace.output[i] = residual_input[i] + trace.down[i];
-}
-
-void finish_ffn(const std::filesystem::path& model_path, const Directory& directory,
-    const std::string& prefix, std::span<const float> residual_input,
-    MatvecKernels kernels, const QuantizedMatrix* down, Qwen35FfnTrace& trace) {
-    activate_ffn(trace);
-    ffn_project(model_path, directory, prefix, down, "ffn_down.weight", trace.activated, trace.down, kernels);
-    add_ffn_residual(residual_input, trace);
-}
-
-Qwen35FfnTrace evaluate_ffn(
-    const std::filesystem::path& model_path, const Directory& directory,
-    const std::string& prefix, std::span<const float> residual_input,
-    MatvecKernels kernels, const FfnWeights& weights) {
-    auto trace = prepare_ffn(model_path, directory, prefix, residual_input);
-    if (weights.gate && weights.up) {
-        trace.activated.resize(Qwen35Layout::intermediate);
-        if (quantized_ffn_gate_up_swiglu(*weights.gate, *weights.up, trace.normalized, trace.activated, kernels)) {
-            trace.down.resize(Qwen35Layout::hidden);
-            ffn_project(model_path, directory, prefix, weights.down, "ffn_down.weight", trace.activated, trace.down, kernels);
-            add_ffn_residual(residual_input, trace);
-            return trace;
-        }
+    std::size_t qwen35_hidden(const Directory& directory) {
+        return static_cast<std::size_t>(directory.integers.at("qwen35.embedding_length"));
     }
-    ffn_project(model_path, directory, prefix, weights.gate, "ffn_gate.weight", trace.normalized, trace.gate, kernels);
-    ffn_project(model_path, directory, prefix, weights.up, "ffn_up.weight", trace.normalized, trace.up, kernels);
-    finish_ffn(model_path, directory, prefix, residual_input, kernels, weights.down, trace);
-    return trace;
-}
 
-std::string checked_prefix(const Directory& directory, std::uint32_t layer) {
-    if (!directory.layout_validated) Qwen35Layout::validate(directory);
-    if (layer >= Qwen35Layout::layers) throw std::out_of_range("Qwen3.5 FFN layer index is out of range");
-    return "blk." + std::to_string(layer) + ".";
-}
+    std::size_t qwen35_intermediate(const Directory& directory) {
+        return static_cast<std::size_t>(directory.integers.at("qwen35.feed_forward_length"));
+    }
+
+    Qwen35FfnTrace prepare_ffn(const std::filesystem::path& model_path, const Directory& directory,
+        const std::string& prefix, std::span<const float> residual_input) {
+        const std::size_t hidden = qwen35_hidden(directory);
+        const std::size_t inter = qwen35_intermediate(directory);
+        if (residual_input.size() != hidden)
+            throw std::invalid_argument("Qwen3.5 FFN input must match the hidden width");
+
+        std::vector<float> norm_scratch;
+        const auto norm_weight = read_f32_span(model_path, directory,
+            prefix + "post_attention_norm.weight", {hidden}, norm_scratch);
+        Qwen35FfnTrace trace;
+        trace.normalized.resize(hidden);
+        rms_norm_f32(residual_input, trace.normalized,
+            directory.floats.at("qwen35.attention.layer_norm_rms_epsilon"));
+        multiply_f32(trace.normalized, norm_weight, trace.normalized);
+        trace.gate.resize(inter);
+        trace.up.resize(inter);
+        return trace;
+    }
+
+    void ffn_project(const std::filesystem::path& model_path, const Directory& directory,
+        const std::string& prefix, const QuantizedMatrix* matrix, const char* suffix,
+        std::span<const float> input, std::span<float> output, MatvecKernels kernels) {
+        if (matrix)
+            quantized_matvec(*matrix, input, output, kernels);
+        else
+            quantized_matvec(model_path, directory, prefix + suffix, input, output, kernels);
+    }
+
+    void activate_ffn(std::size_t hidden, std::size_t inter, Qwen35FfnTrace& trace) {
+        trace.activated.resize(inter);
+        swiglu_f32(trace.gate, trace.up, trace.activated);
+        trace.down.resize(hidden);
+    }
+
+    void add_ffn_residual(std::span<const float> residual_input, Qwen35FfnTrace& trace) {
+        trace.output.resize(residual_input.size());
+        for (std::size_t i = 0; i < trace.output.size(); ++i)
+            trace.output[i] = residual_input[i] + trace.down[i];
+    }
+
+    void finish_ffn(const std::filesystem::path& model_path, const Directory& directory,
+        const std::string& prefix, std::span<const float> residual_input,
+        MatvecKernels kernels, const QuantizedMatrix* down, Qwen35FfnTrace& trace) {
+        const std::size_t hidden = qwen35_hidden(directory);
+        const std::size_t inter = qwen35_intermediate(directory);
+        activate_ffn(hidden, inter, trace);
+        ffn_project(model_path, directory, prefix, down, "ffn_down.weight", trace.activated, trace.down, kernels);
+        add_ffn_residual(residual_input, trace);
+    }
+
+    Qwen35FfnTrace evaluate_ffn(
+        const std::filesystem::path& model_path, const Directory& directory,
+        const std::string& prefix, std::span<const float> residual_input,
+        MatvecKernels kernels, const FfnWeights& weights) {
+        const std::size_t hidden = qwen35_hidden(directory);
+        const std::size_t inter = qwen35_intermediate(directory);
+        auto trace = prepare_ffn(model_path, directory, prefix, residual_input);
+        if (weights.gate && weights.up) {
+            trace.activated.resize(inter);
+            if (quantized_ffn_gate_up_swiglu(*weights.gate, *weights.up, trace.normalized, trace.activated, kernels)) {
+                trace.down.resize(hidden);
+                ffn_project(model_path, directory, prefix, weights.down, "ffn_down.weight", trace.activated, trace.down, kernels);
+                add_ffn_residual(residual_input, trace);
+                return trace;
+            }
+        }
+        ffn_project(model_path, directory, prefix, weights.gate, "ffn_gate.weight", trace.normalized, trace.gate, kernels);
+        ffn_project(model_path, directory, prefix, weights.up, "ffn_up.weight", trace.normalized, trace.up, kernels);
+        finish_ffn(model_path, directory, prefix, residual_input, kernels, weights.down, trace);
+        return trace;
+    }
+
+    std::string checked_prefix(const Directory& directory, std::uint32_t layer) {
+        if (!directory.layout_validated) Qwen35Layout::validate(directory);
+        const auto layers = directory.integers.at("qwen35.block_count");
+        if (layer >= layers) throw std::out_of_range("Qwen3.5 FFN layer index is out of range");
+        return "blk." + std::to_string(layer) + ".";
+    }
 } // namespace
 
 Qwen35FfnTrace qwen35_ffn(const std::filesystem::path& model_path, const Directory& directory,
@@ -103,17 +118,20 @@ Qwen35FfnTrace qwen35_ffn(const std::filesystem::path& model_path, const Directo
 void qwen35_ffn_step(const std::filesystem::path& model_path, const Directory& directory,
     std::uint32_t layer, std::span<float> residual, MatvecKernels kernels,
     const QuantizedMatrix* gate, const QuantizedMatrix* up, const QuantizedMatrix* down) {
-    if (residual.size() != Qwen35Layout::hidden)
-        throw std::invalid_argument("Qwen3.5 FFN input must match the hidden width");
     const auto prefix = checked_prefix(directory, layer);
+    const std::size_t hidden = qwen35_hidden(directory);
+    const std::size_t inter = qwen35_intermediate(directory);
+    if (residual.size() != hidden)
+        throw std::invalid_argument("Qwen3.5 FFN input must match the hidden width");
     thread_local std::vector<float> norm_scratch;
-    thread_local std::vector<float> normalized(Qwen35Layout::hidden);
-    thread_local std::vector<float> gate_buf(Qwen35Layout::intermediate);
-    thread_local std::vector<float> up_buf(Qwen35Layout::intermediate);
-    thread_local std::vector<float> activated(Qwen35Layout::intermediate);
-    thread_local std::vector<float> down_buf(Qwen35Layout::hidden);
+    thread_local std::vector<float> normalized, gate_buf, up_buf, activated, down_buf;
+    normalized.resize(hidden);
+    gate_buf.resize(inter);
+    up_buf.resize(inter);
+    activated.resize(inter);
+    down_buf.resize(hidden);
     const auto norm_weight = read_f32_span(model_path, directory,
-        prefix + "post_attention_norm.weight", {Qwen35Layout::hidden}, norm_scratch);
+        prefix + "post_attention_norm.weight", {hidden}, norm_scratch);
     rms_norm_f32(residual, normalized, directory.floats.at("qwen35.attention.layer_norm_rms_epsilon"));
     multiply_f32(normalized, norm_weight, normalized);
     if (!gate || !up || !quantized_ffn_gate_up_swiglu(*gate, *up, normalized, activated, kernels)) {
@@ -122,7 +140,7 @@ void qwen35_ffn_step(const std::filesystem::path& model_path, const Directory& d
         swiglu_f32(gate_buf, up_buf, activated);
     }
     ffn_project(model_path, directory, prefix, down, "ffn_down.weight", activated, down_buf, kernels);
-    for (std::size_t i = 0; i < Qwen35Layout::hidden; ++i)
+    for (std::size_t i = 0; i < hidden; ++i)
         residual[i] += down_buf[i];
 }
 
@@ -159,8 +177,8 @@ bool qwen35_ffn_chunk(const std::filesystem::path& model_path, const Directory& 
     if (q8k_batch) {
         if (cancelled()) return false;
         const std::size_t n = rows.size();
-        const std::size_t hidden = Qwen35Layout::hidden;
-        const std::size_t inter = Qwen35Layout::intermediate;
+        const std::size_t hidden = qwen35_hidden(directory);
+        const std::size_t inter = qwen35_intermediate(directory);
         for (const auto& row : rows) {
             if (row.size() != hidden)
                 throw std::invalid_argument("Qwen3.5 FFN input must match the hidden width");
@@ -242,7 +260,9 @@ bool qwen35_ffn_chunk(const std::filesystem::path& model_path, const Directory& 
 
             if (pair_down) {
                 if (cancelled()) return false;
-                for (auto& trace : traces) activate_ffn(trace);
+                const std::size_t hidden = qwen35_hidden(directory);
+                const std::size_t inter = qwen35_intermediate(directory);
+                for (auto& trace : traces) activate_ffn(hidden, inter, trace);
                 quantized_matvec_pair(*weights.down, {traces[0].activated, traces[1].activated},
                                       {traces[0].down, traces[1].down}, kernels);
             }

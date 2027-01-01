@@ -33,10 +33,14 @@ Qwen35Decoder::Qwen35Decoder(std::filesystem::path model, std::size_t capacity,
                              MatvecKernels kernels, bool cache_prefill_ffn_down, bool cache_deltanet_f32,
                              bool cache_deltanet_alpha_beta, GateUpCachePolicy gate_up_cache,
                              bool cache_deltanet_quantized, std::filesystem::path repacked_path)
-    : model_(std::move(model)), directory_(read_gguf(model_)), capacity_(capacity), kernels_(kernels),
+    : model_(std::move(model)), directory_(read_gguf(model_)),
+      config_(Qwen35Config::from_directory(directory_)), capacity_(capacity), kernels_(kernels),
+      layers_(config_.layers),
       cache_prefill_ffn_down_(cache_prefill_ffn_down),
-      cache_deltanet_alpha_beta_(cache_deltanet_alpha_beta) {
-    Qwen35Layout::validate(directory_);
+      cache_deltanet_alpha_beta_(cache_deltanet_alpha_beta),
+      prefill_ffn_down_(config_.layers),
+      prefill_ffn_gate_up_(config_.layers),
+      mapped_ffn_views_(config_.layers) {
     directory_.layout_validated = true;
     directory_.mapped_file = MappedFile::open(model_);
     if (!repacked_path.empty()) {
@@ -47,17 +51,17 @@ Qwen35Decoder::Qwen35Decoder(std::filesystem::path model, std::size_t capacity,
         pool_ = std::make_unique<ThreadPool>(kernels_.workers, kernels_.placement);
         kernels_.pool = pool_.get();
     }
-    if (capacity_ == 0 || capacity_ > directory_.integers.at("qwen35.context_length"))
+    if (capacity_ == 0 || capacity_ > config_.context_length)
         throw std::invalid_argument("decoder capacity must fit the model context");
-    output_gain_ = read_f32_vector(model_, directory_, "output_norm.weight", Qwen35Layout::hidden);
-    for (std::uint32_t layer = 0; layer < layers_.size(); ++layer) {
+    output_gain_ = read_f32_vector(model_, directory_, "output_norm.weight", config_.hidden);
+    for (std::uint32_t layer = 0; layer < config_.layers; ++layer) {
         const auto prefix = "blk." + std::to_string(layer) + ".";
         if (directory_.mapped_file) {
             mapped_ffn_views_[layer][0] = std::make_unique<QuantizedMatrix>(model_, directory_, prefix + "ffn_gate.weight");
             mapped_ffn_views_[layer][1] = std::make_unique<QuantizedMatrix>(model_, directory_, prefix + "ffn_up.weight");
             mapped_ffn_views_[layer][2] = std::make_unique<QuantizedMatrix>(model_, directory_, prefix + "ffn_down.weight");
         }
-        if (Qwen35Layout::recurrent(layer)) {
+        if (config_.recurrent(layer)) {
             auto mixer = std::make_unique<Qwen35DeltaNet>(layer, capacity_);
             if (cache_deltanet_f32) mixer->load_f32_weights(model_, directory_);
             if (cache_deltanet_quantized) {
@@ -89,11 +93,12 @@ Qwen35Decoder::GateUpCacheAdmission Qwen35Decoder::estimate_gate_up_cache(
     const auto& tensors = directory_.tensors;
     std::uint64_t state_bytes = 0;
     std::uint64_t weight_bytes = tensors.at("output_norm.weight").bytes +
-                                 tensors.at("token_embd.weight").bytes;
-    for (unsigned layer = 0; layer < layers_.size(); ++layer) {
-        if (Qwen35Layout::recurrent(layer)) {
+                                 tensors.at("token_embd.weight").bytes +
+                                 (config_.has_output_weight ? tensors.at("output.weight").bytes : 0);
+    for (unsigned layer = 0; layer < config_.layers; ++layer) {
+        if (config_.recurrent(layer)) {
             state_bytes += Qwen35DeltaNet::state_bytes();
-            if (cache_deltanet_f32) weight_bytes += Qwen35DeltaNet::f32_weight_bytes();
+            if (cache_deltanet_f32) weight_bytes += Qwen35DeltaNet::f32_weight_bytes(config_.hidden);
         } else {
             state_bytes += attention_bytes;
         }
@@ -108,13 +113,15 @@ Qwen35Decoder::GateUpCacheAdmission Qwen35Decoder::estimate_gate_up_cache(
 }
 
 std::vector<float> Qwen35Decoder::project_logits(std::span<const float> residual) {
-    const float epsilon = directory_.floats.at("qwen35.attention.layer_norm_rms_epsilon");
-    thread_local std::vector<float> normalized(Qwen35Layout::hidden);
-    rms_norm_f32(residual, normalized, epsilon);
+    thread_local std::vector<float> normalized;
+    normalized.resize(config_.hidden);
+    rms_norm_f32(residual, normalized, config_.rms_epsilon);
     multiply_f32(normalized, output_gain_, normalized);
-    std::vector<float> logits(Qwen35Layout::vocabulary);
-    if (!output_weights_)
-        output_weights_ = std::make_unique<QuantizedMatrix>(model_, directory_, "token_embd.weight");
+    std::vector<float> logits(config_.vocabulary);
+    if (!output_weights_) {
+        output_weights_ = std::make_unique<QuantizedMatrix>(
+            model_, directory_, config_.has_output_weight ? "output.weight" : "token_embd.weight");
+    }
     quantized_matvec(*output_weights_, normalized, logits, kernels_);
     if (!std::ranges::all_of(logits, [](float value) { return std::isfinite(value); }))
         throw std::runtime_error("non-finite decoder logits");
@@ -144,20 +151,21 @@ std::vector<float> Qwen35Decoder::step(std::uint32_t token_id) {
 }
 
 std::vector<float> Qwen35Decoder::step(std::uint32_t token_id, bool return_logits) {
-    if (token_id >= Qwen35Layout::vocabulary) throw std::out_of_range("token ID is outside the vocabulary");
+    if (token_id >= config_.vocabulary) throw std::out_of_range("token ID is outside the vocabulary");
     if (length_ == capacity_) throw std::out_of_range("decoder context is full");
     const auto embedding_start = std::chrono::steady_clock::now();
     const auto embedding = read_qwen35_embedding(model_, directory_, token_id);
     add_stage_time(stage_profile.embedding_ns, embedding_start);
-    thread_local std::vector<float> residual(Qwen35Layout::hidden);
+    thread_local std::vector<float> residual;
+    residual.resize(config_.hidden);
     std::copy(embedding.begin(), embedding.end(), residual.begin());
     try {
-        for (std::uint32_t layer = 0; layer < layers_.size(); ++layer) {
+        for (std::uint32_t layer = 0; layer < config_.layers; ++layer) {
             const auto mixer_start = std::chrono::steady_clock::now();
             std::visit([&](auto& mixer) {
                 mixer->evaluate_step(model_, directory_, length_, residual, kernels_);
             }, layers_[layer]);
-            if (Qwen35Layout::recurrent(layer))
+            if (config_.recurrent(layer))
                 add_stage_time(stage_profile.deltanet_ns, mixer_start);
             else
                 add_stage_time(stage_profile.attention_ns, mixer_start);
@@ -189,7 +197,7 @@ void Qwen35Decoder::validate_tokens(std::span<const std::uint32_t> tokens) const
     if (tokens.size() > capacity_ - length_)
         throw std::out_of_range("prompt exceeds remaining decoder context");
     for (const auto token : tokens)
-        if (token >= Qwen35Layout::vocabulary) throw std::out_of_range("token ID is outside the vocabulary");
+        if (token >= config_.vocabulary) throw std::out_of_range("token ID is outside the vocabulary");
 }
 
 std::vector<std::vector<float>> Qwen35Decoder::prefill_chunk(
@@ -214,7 +222,7 @@ std::optional<std::vector<std::vector<float>>> Qwen35Decoder::evaluate_chunk(
         add_stage_time(stage_profile.embedding_ns, embedding_start);
     }
     try {
-        for (std::uint32_t layer = 0; layer < layers_.size(); ++layer) {
+        for (std::uint32_t layer = 0; layer < config_.layers; ++layer) {
             const auto mixer_start = std::chrono::steady_clock::now();
             std::visit([&](auto& mixer) {
                 using MixerType = typename std::decay_t<decltype(mixer)>::element_type;
@@ -223,7 +231,7 @@ std::optional<std::vector<std::vector<float>>> Qwen35Decoder::evaluate_chunk(
                 else
                     mixer->stage_chunk(model_, directory_, rows, kernels_);
             }, layers_[layer]);
-            if (Qwen35Layout::recurrent(layer))
+            if (config_.recurrent(layer))
                 add_stage_time(stage_profile.deltanet_ns, mixer_start);
             else
                 add_stage_time(stage_profile.attention_ns, mixer_start);

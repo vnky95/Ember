@@ -54,8 +54,8 @@ std::uint64_t Qwen35DeltaNet::state_bytes() noexcept {
     return 2 * (history_size + matrix_size) * sizeof(float);
 }
 
-std::uint64_t Qwen35DeltaNet::f32_weight_bytes() noexcept {
-    return (Qwen35Layout::hidden + 2 * heads + taps * channels + width) * sizeof(float);
+std::uint64_t Qwen35DeltaNet::f32_weight_bytes(std::size_t hidden) noexcept {
+    return (hidden + 2 * heads + taps * channels + width) * sizeof(float);
 }
 
 std::uint64_t Qwen35DeltaNet::projection_weight_bytes(const Directory& directory) const {
@@ -73,8 +73,9 @@ void Qwen35DeltaNet::load_projection_weights(const std::filesystem::path& model,
 
 void Qwen35DeltaNet::load_f32_weights(const std::filesystem::path& model, const Directory& directory) {
     const auto prefix = "blk." + std::to_string(layer_) + ".";
+    const auto hidden = static_cast<std::size_t>(directory.integers.at("qwen35.embedding_length"));
     f32_weights_.emplace(F32Weights{
-        read_f32_vector(model, directory, prefix + "attn_norm.weight", Qwen35Layout::hidden),
+        read_f32_vector(model, directory, prefix + "attn_norm.weight", hidden),
         read_f32_vector(model, directory, prefix + "ssm_dt.bias", heads),
         read_f32_vector(model, directory, prefix + "ssm_a", heads),
         read_f32_tensor(model, directory, prefix + "ssm_conv1d.weight", {taps, channels}),
@@ -124,17 +125,18 @@ void Qwen35DeltaNet::stage_chunk(const std::filesystem::path& model, const Direc
     if (kernels.q4_q8k && kernels.q5_q8k && kernels.q6_q8k &&
         rows.size() >= 2 && q4_q8k_avx2_available()) {
         const auto epsilon = directory.floats.at("qwen35.attention.layer_norm_rms_epsilon");
+        const std::size_t hidden = static_cast<std::size_t>(directory.integers.at("qwen35.embedding_length"));
         const std::size_t n = rows.size();
         thread_local std::vector<Qwen35DeltaNetTrace> traces;
         traces.assign(n, {});
         thread_local std::vector<float> norm_scratch;
         const std::span<const float> norm_weight = f32_weights_
             ? std::span<const float>(f32_weights_->input_norm)
-            : read_f32_span(model, directory, prefix + "attn_norm.weight", {Qwen35Layout::hidden}, norm_scratch);
+            : read_f32_span(model, directory, prefix + "attn_norm.weight", {hidden}, norm_scratch);
         std::vector<std::span<const float>> norm_in(n);
         std::vector<std::span<float>> qkv_out(n), gate_out(n), alpha_out(n), beta_out(n);
         for (std::size_t i = 0; i < n; ++i) {
-            traces[i].normalized.resize(Qwen35Layout::hidden);
+            traces[i].normalized.resize(hidden);
             rms_norm_f32(rows[i], traces[i].normalized, epsilon);
             multiply_f32(traces[i].normalized, norm_weight, traces[i].normalized);
             traces[i].raw_qkv.resize(channels);
@@ -165,13 +167,13 @@ void Qwen35DeltaNet::stage_chunk(const std::filesystem::path& model, const Direc
         std::vector<std::span<float>> proj_out(n);
         for (std::size_t i = 0; i < n; ++i) {
             traces[i] = advance_row(rows[i], std::move(traces[i]), true);
-            traces[i].projected.resize(Qwen35Layout::hidden);
+            traces[i].projected.resize(hidden);
             gated_in[i] = traces[i].gated;
             proj_out[i] = traces[i].projected;
         }
         quantized_matvec_batch(weights.output, gated_in, proj_out, kernels);
         for (std::size_t i = 0; i < n; ++i) {
-            for (std::size_t j = 0; j < Qwen35Layout::hidden; ++j) {
+            for (std::size_t j = 0; j < hidden; ++j) {
                 rows[i][j] += traces[i].projected[j];
                 if (!std::isfinite(rows[i][j])) throw std::runtime_error("non-finite DeltaNet output");
             }
@@ -201,9 +203,10 @@ void Qwen35DeltaNet::stage_chunk(const std::filesystem::path& model, const Direc
 std::vector<float> Qwen35DeltaNet::normalize_input(const std::filesystem::path& model,
     const Directory& directory, const std::string& prefix,
     std::span<const float> residual, float epsilon) const {
-    if (residual.size() != Qwen35Layout::hidden)
+    const std::size_t hidden = static_cast<std::size_t>(directory.integers.at("qwen35.embedding_length"));
+    if (residual.size() != hidden)
         throw std::invalid_argument("invalid DeltaNet residual width");
-    std::vector<float> normalized(Qwen35Layout::hidden);
+    std::vector<float> normalized(hidden);
     rms_norm_f32(residual, normalized, epsilon);
     if (f32_weights_) {
         multiply_f32(normalized, f32_weights_->input_norm, normalized);
@@ -290,9 +293,9 @@ Qwen35DeltaNetTrace Qwen35DeltaNet::evaluate_row(const std::filesystem::path& mo
     const Directory& directory, std::span<const float> residual, MatvecKernels kernels,
     std::span<const float> history, std::span<const float> matrix, const ProjectionWeights* projection_weights,
     Qwen35DeltaNetTrace trace, bool skip_output_projection) {
-    constexpr auto hidden = Qwen35Layout::hidden;
-    if (residual.size() != hidden) throw std::invalid_argument("invalid DeltaNet residual width");
     if (!directory.layout_validated) Qwen35Layout::validate(directory);
+    const std::size_t hidden = static_cast<std::size_t>(directory.integers.at("qwen35.embedding_length"));
+    if (residual.size() != hidden) throw std::invalid_argument("invalid DeltaNet residual width");
     if (capacity_ > directory.integers.at("qwen35.context_length"))
         throw std::invalid_argument("DeltaNet capacity exceeds model context");
     const auto prefix = "blk." + std::to_string(layer_) + ".";
@@ -460,9 +463,9 @@ void Qwen35DeltaNet::evaluate_step(const std::filesystem::path& model, const Dir
     if (pending_) throw std::logic_error("commit or discard pending DeltaNet state first");
     if (position != length_ || position >= capacity_)
         throw std::out_of_range("DeltaNet position must equal committed length and fit the context");
-    constexpr auto hidden = Qwen35Layout::hidden;
-    if (residual.size() != hidden) throw std::invalid_argument("invalid DeltaNet residual width");
     if (!directory.layout_validated) Qwen35Layout::validate(directory);
+    const std::size_t hidden = static_cast<std::size_t>(directory.integers.at("qwen35.embedding_length"));
+    if (residual.size() != hidden) throw std::invalid_argument("invalid DeltaNet residual width");
     if (capacity_ > directory.integers.at("qwen35.context_length"))
         throw std::invalid_argument("DeltaNet capacity exceeds model context");
 
@@ -470,11 +473,13 @@ void Qwen35DeltaNet::evaluate_step(const std::filesystem::path& model, const Dir
     const auto epsilon = directory.floats.at("qwen35.attention.layer_norm_rms_epsilon");
     const ProjectionWeights* weights = projection_weights_ ? &*projection_weights_ : nullptr;
     thread_local F32Weights scratch;
-    thread_local std::vector<float> normalized(hidden), raw_qkv(channels), z(inner);
+    thread_local std::vector<float> normalized, raw_qkv(channels), z(inner);
     thread_local std::vector<float> alpha(heads), beta_logits(heads), beta(heads), decay(heads);
     thread_local std::vector<float> convolution(channels), activated(channels);
     thread_local std::vector<float> query(qk), key(qk), prediction(inner), delta(inner), core(inner);
-    thread_local std::vector<float> output_norm(inner), gated(inner), projected(hidden);
+    thread_local std::vector<float> output_norm(inner), gated(inner), projected;
+    normalized.resize(hidden);
+    projected.resize(hidden);
 
     const auto gain = [&](const char* name, std::size_t count,
                           std::vector<float> F32Weights::* member) -> std::span<const float> {

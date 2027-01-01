@@ -49,7 +49,7 @@ private:
         std::vector<float> input_norm, dt_bias, decay, convolution, output_norm;
     };
     static std::uint64_t state_bytes() noexcept;
-    static std::uint64_t f32_weight_bytes() noexcept;
+    static std::uint64_t f32_weight_bytes(std::size_t hidden) noexcept;
     std::uint64_t projection_weight_bytes(const Directory&) const;
     void load_projection_weights(const std::filesystem::path&, const Directory&);
     void load_f32_weights(const std::filesystem::path&, const Directory&);

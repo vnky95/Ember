@@ -196,17 +196,19 @@ void inspect(const std::filesystem::path& path, bool list) {
         return;
     }
 
-    Qwen35Layout::validate(d);
-    constexpr auto full = Qwen35Layout::layers / Qwen35Layout::interval;
-    std::cout << "Qwen3.5 4B text layout matched | " << Qwen35Layout::layers - full
+    const auto cfg = Qwen35Config::from_directory(d);
+    const auto full = cfg.layers / cfg.interval;
+    std::cout << "Qwen3.5 text layout matched | " << cfg.layers - full
               << " recurrent + " << full << " full attention layers\n"
-              << "Hidden " << Qwen35Layout::hidden << " | FFN " << Qwen35Layout::intermediate
-              << " | declared context " << d.integers.at("qwen35.context_length") << '\n'
-              << "Qwen35 byte BPE | " << Qwen35Layout::vocabulary << " tokens | "
+              << "Hidden " << cfg.hidden << " | FFN " << cfg.intermediate
+              << " | declared context " << cfg.context_length << '\n'
+              << "Qwen35 byte BPE | " << cfg.vocabulary << " tokens | "
               << d.arrays.at("tokenizer.ggml.merges").count << " merges | EOS "
               << d.integers.at("tokenizer.ggml.eos_token_id") << " | chat template "
               << (d.strings.contains("tokenizer.chat_template") ? "present" : "absent") << '\n'
-              << "Shared token embedding and output head | inspection only\n";
+              << (cfg.has_output_weight ? "Separate token embedding and output head"
+                                        : "Shared token embedding and output head")
+              << " | inspection only\n";
 }
 
 void embedding(const std::filesystem::path& path, std::string_view id_text, bool show_values) {
@@ -224,7 +226,8 @@ void embedding(const std::filesystem::path& path, std::string_view id_text, bool
         squared_norm += static_cast<double>(value) * value;
         max_abs = std::max(max_abs, std::abs(value));
     }
-    std::cout << "Qwen3.5 Q6_K embedding | token " << token_id << " | " << values.size()
+    const auto emb_enc = directory.tensors.at("token_embd.weight").encoding;
+    std::cout << "Qwen3.5 " << encoding_name(emb_enc) << " embedding | token " << token_id << " | " << values.size()
               << " values | L2 " << std::sqrt(squared_norm) << " | max abs " << max_abs << '\n';
     if (show_values) {
         std::cout.precision(std::numeric_limits<float>::max_digits10);
@@ -703,7 +706,8 @@ void print_stage(std::string_view name, const std::vector<float>& values, bool t
 
 void ffn(const std::filesystem::path& model_path, std::uint32_t layer, bool trace_output) {
     const auto directory = read_gguf(model_path);
-    std::vector<float> residual(Qwen35Layout::hidden);
+    const auto cfg = Qwen35Config::from_directory(directory);
+    std::vector<float> residual(cfg.hidden);
     for (std::size_t i = 0; i < residual.size(); ++i)
         residual[i] = (static_cast<int>((i * 37) % 257) - 128) * (1.0f / 256.0f);
     const auto result = qwen35_ffn(model_path, directory, layer, residual);
@@ -718,8 +722,9 @@ void ffn(const std::filesystem::path& model_path, std::uint32_t layer, bool trac
 
 void attention(const std::filesystem::path& model_path, std::uint32_t layer, bool trace_output) {
     const auto directory = read_gguf(model_path);
+    const auto cfg = Qwen35Config::from_directory(directory);
     Qwen35Attention cache(layer, 2);
-    std::vector<float> residual(Qwen35Layout::hidden);
+    std::vector<float> residual(cfg.hidden);
     for (std::size_t p = 0; p < 2; ++p) {
         for (std::size_t i = 0; i < residual.size(); ++i)
             residual[i] = (static_cast<int>((i * (37 + 16 * p) + 19 * p) % 257) - 128) / 256.0f;
@@ -750,8 +755,9 @@ void attention(const std::filesystem::path& model_path, std::uint32_t layer, boo
 }
 void deltanet(const std::filesystem::path& model_path, std::uint32_t layer, bool trace_output) {
     const auto directory = read_gguf(model_path);
+    const auto cfg = Qwen35Config::from_directory(directory);
     Qwen35DeltaNet state(layer, 5);
-    std::vector<float> residual(Qwen35Layout::hidden);
+    std::vector<float> residual(cfg.hidden);
     for (std::size_t p = 0; p < 5; ++p) {
         for (std::size_t i = 0; i < residual.size(); ++i)
             residual[i] = (static_cast<int>((i * (37 + 16 * p) + 19 * p) % 257) - 128) / 256.0f;
@@ -1603,8 +1609,7 @@ int main(int argc, char** argv) {
                 const std::string_view value(argv[i]);
                 std::uint32_t token{};
                 const auto [last, error] = std::from_chars(value.data(), value.data() + value.size(), token);
-                if (error != std::errc{} || last != value.data() + value.size() ||
-                    token >= Qwen35Layout::vocabulary) {
+                if (error != std::errc{} || last != value.data() + value.size()) {
                     std::cerr << "Invalid token ID: " << value << '\n';
                     return 2;
                 }

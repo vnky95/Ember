@@ -530,19 +530,18 @@ void decode_q8_0_block(const std::uint8_t* block, float* output) {
         output[j] = d * static_cast<float>(qs[j]);
 }
 
-std::array<float, 2560> read_qwen35_embedding(
+std::vector<float> read_qwen35_embedding(
     const std::filesystem::path& model_path, const Directory& directory,
     std::uint32_t token_id) {
     const auto found = directory.tensors.find("token_embd.weight");
     if (found == directory.tensors.end()) throw std::runtime_error("missing token_embd.weight");
     const Tensor& tensor = found->second;
-    if (tensor.encoding != Encoding::q6_k || tensor.shape.size() != 2 ||
-        tensor.shape[0] != 2560 || tensor.shape[1] != 248320)
-        throw std::runtime_error("token_embd.weight is not the expected Qwen3.5 4B Q6_K table");
-    const auto row = read_row(model_path, directory, tensor, token_id);
-    std::array<float, 2560> result{};
-    std::copy(row.begin(), row.end(), result.begin());
-    return result;
+    const auto hidden_it = directory.integers.find("qwen35.embedding_length");
+    if (hidden_it == directory.integers.end() || tensor.shape.size() != 2 ||
+        tensor.shape[0] != hidden_it->second ||
+        (tensor.encoding != Encoding::q4_k && tensor.encoding != Encoding::q5_k && tensor.encoding != Encoding::q6_k))
+        throw std::runtime_error("token_embd.weight is not a supported Qwen3.5 embedding table");
+    return read_row(model_path, directory, tensor, token_id);
 }
 
 std::vector<float> read_quantized_tensor_row(

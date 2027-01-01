@@ -85,11 +85,12 @@ private:
 
     std::filesystem::path model_;
     Directory directory_;
+    Qwen35Config config_;
     std::size_t capacity_;
     std::unique_ptr<ThreadPool> pool_;
     MatvecKernels kernels_;
     std::size_t length_ = 0;
-    std::array<Mixer, Qwen35Layout::layers> layers_;
+    std::vector<Mixer> layers_;
     std::vector<float> output_gain_;
     std::unique_ptr<QuantizedMatrix> output_weights_;
     // Immutable compressed weights, independent of the sequence commit cursor.
@@ -98,9 +99,9 @@ private:
     bool cache_prefill_ffn_gate_up_ = false;
     std::uint64_t deltanet_quantized_cache_bytes_ = 0;
     std::optional<GateUpCacheAdmission> gate_up_cache_admission_;
-    std::array<std::unique_ptr<QuantizedMatrix>, Qwen35Layout::layers> prefill_ffn_down_;
-    std::array<std::array<std::unique_ptr<QuantizedMatrix>, 2>, Qwen35Layout::layers> prefill_ffn_gate_up_;
+    std::vector<std::unique_ptr<QuantizedMatrix>> prefill_ffn_down_;
+    std::vector<std::array<std::unique_ptr<QuantizedMatrix>, 2>> prefill_ffn_gate_up_;
     // Zero-RAM mapped FFN views when directory_.mapped_file is active.
-    std::array<std::array<std::unique_ptr<QuantizedMatrix>, 3>, Qwen35Layout::layers> mapped_ffn_views_;
+    std::vector<std::array<std::unique_ptr<QuantizedMatrix>, 3>> mapped_ffn_views_;
 };
 } // namespace pocketforge
