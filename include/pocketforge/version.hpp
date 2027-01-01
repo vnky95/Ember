@@ -1,6 +1,6 @@
 #pragma once
 #ifndef EMBER_VERSION
-#define EMBER_VERSION 0.1.4
+#define EMBER_VERSION 0.1.5
 #endif
 #define EMBER_STRING_IMPL(x) #x
 #define EMBER_STRING(x) EMBER_STRING_IMPL(x)
