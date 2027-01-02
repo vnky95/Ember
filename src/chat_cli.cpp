@@ -220,8 +220,7 @@ std::size_t message_margin(std::size_t columns) {
     return columns >= 12 ? display_cols(prompt_prefix) : 0;
 }
 
-// Only buffer a word when it may have to move to the next line. Long words
-// and text without spaces stream directly once they start a fresh line.
+// Wrap on visible cells, keeping terminal styles attached to the word.
 class MessageLayout {
     std::size_t used_ = 0;
     std::size_t spaces_ = 0;
@@ -230,7 +229,8 @@ class MessageLayout {
     bool direct_ = true;
 
 public:
-    std::string append(std::string_view text, std::size_t columns, bool final = false) {
+    std::string wrap(std::string_view text, std::size_t columns,
+                       std::size_t hanging = 0) {
         const auto margin = message_margin(columns);
         const auto width = margin ? columns - 2 * margin : std::max<std::size_t>(2, columns) - 1;
         std::string output;
@@ -241,7 +241,10 @@ public:
         };
         auto flush_word = [&] {
             if (word_.empty()) return;
-            if (used_ && used_ + spaces_ + word_width_ > width) newline();
+            if (used_ && used_ + spaces_ + word_width_ > width) {
+                newline();
+                if (hanging + word_width_ <= width) spaces_ = hanging;
+            }
             if (!used_) {
                 output.append(margin, ' ');
                 // Retain indentation on explicit newlines, including code blocks.
@@ -254,6 +257,14 @@ public:
             spaces_ = word_width_ = 0;
         };
         while (!text.empty()) {
+            if (text.starts_with("\x1b[")) {
+                const auto end = text.find('m');
+                if (end != text.npos) {
+                    word_ += text.substr(0, end + 1);
+                    text.remove_prefix(end + 1);
+                    continue;
+                }
+            }
             auto ch = text.substr(0, utf8_next_boundary(text, 0));
             text.remove_prefix(ch.size());
             if (ch == "\n" || ch == " " || ch == "\t") {
@@ -269,13 +280,277 @@ public:
             word_width_ += cell_width(ch);
             if (direct_ || used_ + spaces_ + word_width_ > width) flush_word();
         }
-        if (final) flush_word();
+        flush_word();
         return output;
     }
 };
 
 std::string format_message(std::string_view text, std::size_t columns) {
-    return MessageLayout{}.append(terminal_text(text, true), columns, true);
+    return MessageLayout{}.wrap(terminal_text(text, true), columns);
+}
+
+// Markdown is a display transform. Only the renderer inserts SGR sequences,
+// after terminal_text has filtered control characters from the model.
+std::size_t styled_cols(std::string_view text) {
+    std::size_t width = 0;
+    while (!text.empty()) {
+        const auto esc = text.find('\x1b');
+        width += display_cols(text.substr(0, esc));
+        if (esc == text.npos) break;
+        const auto end = text.find('m', esc);
+        if (end == text.npos) break;
+        text.remove_prefix(end + 1);
+    }
+    return width;
+}
+
+class ReplyMarkdown {
+    const TerminalStyle& st;
+    std::string fence, language;
+    std::size_t indent = 0;
+    bool block_comment = false;
+    bool preview = false;
+
+    static bool ident(unsigned char c) { return std::isalnum(c) || c == '_'; }
+
+    std::string highlight(std::string_view s) {
+        constexpr std::string_view keywords =
+            " auto bool break case char class const constexpr continue def do double else enum "
+            " export extern false float fn for from func function if import in int interface "
+            " let long namespace new null nullptr private public return short signed sizeof "
+            " static string struct switch template this throw true try typedef unsigned using "
+            " var void while yield async await as catch except None True False self mut pub ";
+        const bool hash_comments = language == "py" || language == "python" || language == "sh" ||
+            language == "bash" || language == "shell" || language == "powershell" ||
+            language == "ps1" || language == "yaml" || language == "ruby";
+        std::string out;
+        for (std::size_t i = 0; i < s.size();) {
+            const auto start = i;
+            const char* color = "";
+            const auto rest = s.substr(i);
+            if (block_comment || (!hash_comments && rest.starts_with("/*"))) {
+                const auto end = s.find("*/", i + (block_comment ? 0 : 2));
+                block_comment = end == s.npos;
+                i = block_comment ? s.size() : end + 2;
+                color = st.dim();
+            } else if (rest.starts_with("//") || (hash_comments && s[i] == '#') ||
+                       (language == "sql" && rest.starts_with("--"))) {
+                color = st.dim();
+                i = s.size();
+            } else if (s[i] == '#' && s.find_first_not_of(" \t") == i) {
+                color = st.red();
+                i = s.size();
+            } else if (s[i] == '"' || s[i] == '\'' || s[i] == '`') {
+                const char quote = s[i++];
+                while (i < s.size()) {
+                    const char c = s[i++];
+                    if (c == quote) break;
+                    if (c == '\\' && i < s.size()) ++i;
+                }
+                color = st.glow();
+            } else if (ident(s[i])) {
+                while (i < s.size() && ident(s[i])) ++i;
+                const auto word = s.substr(start, i - start);
+                if (std::isdigit(static_cast<unsigned char>(word.front()))) color = st.accent();
+                else if (keywords.find(" " + std::string(word) + " ") != keywords.npos) color = st.green();
+                else if (i < s.size() && s[i] == '(') color = st.cyan();
+            } else {
+                ++i;
+            }
+            out += color;
+            out += s.substr(start, i - start);
+            if (*color) out += st.reset();
+        }
+        return out;
+    }
+
+    std::string inline_text(std::string_view s, std::string base = {}, int depth = 0) const {
+        if (depth >= 6) return std::string(s);
+        std::string out;
+        for (std::size_t i = 0; i < s.size();) {
+            const char c = s[i];
+            if (c == '\\' && i + 1 < s.size() &&
+                std::string_view("*_`~[]#>").find(s[i+1]) != s.npos) {
+                out += s[i+1];
+                i += 2;
+                continue;
+            }
+            if (c == '[') {
+                const auto mid = s.find("](", i+1);
+                const auto end = mid == s.npos ? s.npos : s.find(')', mid+2);
+                if (end != s.npos && s.find('[', i+1) > mid) {
+                    const auto name = s.substr(i+1, mid-i-1);
+                    const auto url = s.substr(mid+2, end-mid-2);
+                    out += st.cyan();
+                    out += name;
+                    if (url != name) out += " (" + std::string(url) + ")";
+                    out += st.reset() + base;
+                    i = end+1;
+                    continue;
+                }
+            }
+            if ((c != '*' && c != '_' && c != '`' && c != '~') ||
+                (c == '_' && i && ident(s[i-1]))) {
+                out += s[i++];
+                continue;
+            }
+            auto start = i+1;
+            while (start < s.size() && s[start] == c) ++start;
+            const auto marker = s.substr(i, start-i);
+            if ((c == '~' && marker.size() != 2) || (c != '`' && marker.size() > 3) ||
+                (start < s.size() && c != '`' && s[start] == ' ')) {
+                out += marker;
+                i = start;
+                continue;
+            }
+            auto end = s.find(marker, start);
+            if (c != '`') {
+                while (end != s.npos && (s[end-1] == ' ' ||
+                       (c == '_' && end+marker.size() < s.size() && ident(s[end+marker.size()]))))
+                    end = s.find(marker, end+1);
+            }
+            if (preview && end == s.npos) end = s.size();
+            if (end == s.npos || end == start) {
+                if (preview && start == s.size()) break;
+                out += marker;
+                i = start;
+                continue;
+            }
+            const auto body = s.substr(start, end-start);
+            if (c == '`') {
+                out += st.cyan();
+                out += body;
+            } else {
+                std::string style;
+                if (st.ansi) {
+                    if (c == '~') style = "\x1b[9m";
+                    else {
+                        if (marker.size() >= 2) style += st.bold();
+                        if (marker.size() % 2) style += "\x1b[3m";
+                    }
+                }
+                out += style + inline_text(body, base + style, depth+1);
+            }
+            out += st.reset() + base;
+            i = end + marker.size();
+        }
+        return out;
+    }
+
+public:
+    explicit ReplyMarkdown(const TerminalStyle& style) : st(style) {}
+
+    // A missing row consumes a fence without adding a blank line.
+    std::optional<std::string> line(std::string_view raw, std::size_t cols, bool partial = false) {
+        preview = partial;
+        const auto clean = terminal_text(raw, true);
+        std::string_view s(clean);
+        const auto spaces = std::min(s.size(), s.find_first_not_of(" \t"));
+        s.remove_prefix(spaces);
+        std::size_t run = 0;
+        if (s.starts_with('`') || s.starts_with('~'))
+            while (run < s.size() && s[run] == s.front()) ++run;
+        std::string body;
+        std::size_t hanging = 0;
+        if (!fence.empty()) {
+            if (s.starts_with(fence) && trim_copy(s.substr(run)).empty()) {
+                fence.clear();
+                return std::nullopt;
+            }
+            body = std::string(indent + 2, ' ') +
+                highlight(std::string_view(clean).substr(std::min(spaces, indent)));
+            hanging = indent + 2;
+        } else if (partial && !s.empty() && (run == s.size() ||
+                   (s.size() <= 6 && s.find_first_not_of('#') == s.npos))) {
+            return std::nullopt;
+        } else if (run >= 3 && s.find(s.front(), run) == s.npos) {
+            fence = s.substr(0, run);
+            language = to_lower_ascii(trim_copy(s.substr(run)));
+            indent = spaces;
+            block_comment = false;
+            return std::nullopt;
+        } else {
+            body.assign(clean, 0, spaces);
+            while (s == ">" || s.starts_with("> ")) {
+                body += std::string(st.muted()) + "│ " + st.reset();
+                s.remove_prefix(std::min<std::size_t>(2, s.size()));
+            }
+            auto hashes = s.find_first_not_of('#');
+            if (hashes >= 1 && hashes <= 6 && s[hashes] == ' ') {
+                s.remove_prefix(hashes+1);
+                body += st.bold() + inline_text(s, st.bold()) + st.reset();
+            } else if (s.size() >= 3 && (s.front() == '-' || s.front() == '*' || s.front() == '_')
+                       && s.find_first_not_of(s.front()) == s.npos) {
+                body += st.muted();
+                for (std::size_t i = 0; i < std::min<std::size_t>(36, cols/2); ++i) body += "─";
+                body += st.reset();
+            } else {
+                const auto digits = s.find_first_not_of("0123456789");
+                if (s.starts_with("- ") || s.starts_with("+ ") || s.starts_with("* ")) {
+                    s.remove_prefix(2);
+                    if (s.starts_with("[ ] ") || s.starts_with("[x] ") || s.starts_with("[X] ")) {
+                        body += s[1] == ' ' ? std::string(st.dim()) + "☐ " : std::string(st.green()) + "☑ ";
+                        s.remove_prefix(4);
+                    } else body += std::string(st.accent()) + "• ";
+                    body += st.reset();
+                } else if (digits > 0 && digits < s.size() &&
+                           (s.substr(digits).starts_with(". ") || s.substr(digits).starts_with(") "))) {
+                    body += st.accent();
+                    body += s.substr(0, digits+2);
+                    body += st.reset();
+                    s.remove_prefix(digits+2);
+                }
+                if (body.size() != spaces) {
+                    s.remove_prefix(std::min(s.size(), s.find_first_not_of(" \t")));
+                    hanging = styled_cols(body);
+                }
+                if (s.starts_with('|') && s.ends_with('|') && s.size() > 2 &&
+                    s.find("\\|") == s.npos) {
+                    const auto count = static_cast<std::size_t>(std::count(s.begin(), s.end(), '|')) - 1;
+                    const auto margin = message_margin(cols);
+                    const auto width = cols - std::min(cols, margin * 2 + spaces + (margin ? 0 : 1));
+                    const bool rule = s.find("---") != s.npos && s.find_first_not_of("| -:") == s.npos;
+                    const auto cell = (width > 1 ? (width - 1) / count : 0);
+                    const std::string bar = std::string(st.muted()) + "│" + st.reset();
+                    if (cell >= 7 && rule) {
+                        body += st.muted();
+                        for (std::size_t k = 0; k <= cell * count; ++k)
+                            body += k % cell ? "─" : "┼";
+                        body += st.reset();
+                    } else if (rule) return std::nullopt;
+                    else {
+                        body += bar;
+                        s.remove_prefix(1);
+                        while (!s.empty()) {
+                            const auto split = s.find('|');
+                            auto value = inline_text(trim_copy(s.substr(0, split)));
+                            body += " " + value;
+                            const auto used = styled_cols(value) + 2;
+                            body.append(cell >= 7 && cell > used ? cell - used : 1, ' ');
+                            body += bar;
+                            s.remove_prefix(split + 1);
+                        }
+                    }
+                } else body += inline_text(s);
+            }
+        }
+        return MessageLayout{}.wrap(body, cols, hanging);
+    }
+};
+
+std::string format_reply(std::string_view text, std::size_t cols, const TerminalStyle& style) {
+    ReplyMarkdown md(style);
+    std::string result;
+    while (!text.empty()) {
+        const auto end = text.find('\n');
+        if (auto row = md.line(text.substr(0, end), cols)) {
+            result += *row;
+            if (end != text.npos) result += '\n';
+        }
+        if (end == text.npos) break;
+        text.remove_prefix(end + 1);
+    }
+    return result;
 }
 
 std::string elide(std::string_view s, std::size_t width) {
@@ -952,7 +1227,7 @@ public:
         const std::size_t cols = term_cols();
         const std::size_t wrap_w = cols > 4 ? cols - 2 : cols;
         if (cfg_.show_thinking && !think_text.empty() && term_rows() >= 7) {
-            std::istringstream body(format_message(think_text, cols));
+            std::istringstream body(format_reply(think_text, cols, TerminalStyle{}));
             std::vector<std::string> wrapped;
             for (std::string line; std::getline(body, line); ) wrapped.push_back(std::move(line));
             const std::size_t rows = term_rows();
@@ -993,6 +1268,35 @@ public:
         temp_cursor_line_ = lines.size() - 1;
         temp_cursor_col_ = lines.back().cols;
         temp_active_ = true;
+    }
+
+    // Only the unfinished source line is provisional. A later token can
+    // close an inline span, change a number into a list, or complete a fence.
+    void render_reply(std::string_view committed, std::string_view preview) {
+        std::string frame = "\x1b[?2026h" + take_erase_temp_seq();
+        frame += committed;
+        if (!preview.empty()) {
+            const auto limit = std::max<std::size_t>(1, term_rows() / 2);
+            auto rows = static_cast<std::size_t>(std::count(preview.begin(), preview.end(), '\n')) + 1;
+            while (rows > limit) {
+                preview.remove_prefix(preview.find('\n') + 1);
+                --rows;
+            }
+            frame += preview;
+            frame += st_.reset();
+            for (;;) {
+                const auto end = preview.find('\n');
+                temp_line_cols_.push_back(styled_cols(preview.substr(0, end)));
+                if (end == preview.npos) break;
+                preview.remove_prefix(end + 1);
+            }
+            temp_cursor_line_ = temp_line_cols_.size() - 1;
+            temp_cursor_col_ = temp_line_cols_.back();
+            temp_active_ = true;
+        }
+        frame += "\x1b[?2026l";
+        append_stdout(frame);
+        std::cout.flush();
     }
 
     void tick_generating_spinner(std::string_view label = "Generating...") {
@@ -1666,7 +1970,7 @@ private:
 class ThinkStreamRenderer {
 public:
     ThinkStreamRenderer(const TerminalStyle& style, ChatTerminal& tui, bool show_thinking)
-        : style_(style), tui_(tui), show_thinking_(show_thinking) {}
+        : style_(style), tui_(tui), answer_(style), show_thinking_(show_thinking) {}
 
     bool answer_started() const noexcept { return answer_started_; }
 
@@ -1716,7 +2020,7 @@ public:
         finalizing_ = true;
         drain(true);
         if (tui_.interactive()) {
-            if (answer_started_) std::cout << answer_.append({}, tui_.term_cols(), true);
+            if (answer_started_) emit_text({});
             if (!answer_started_) {
                 tui_.clear_generating_banner();
                 if (show_thinking_ && !think_text_.empty()) {
@@ -1734,10 +2038,28 @@ public:
 
 private:
     void emit_text(std::string_view text) {
-        const auto clean = terminal_text(text, true);
-        if (tui_.interactive()) std::cout << answer_.append(clean, tui_.term_cols());
-        else std::cout << clean;
-        std::cout.flush();
+        if (!tui_.interactive()) {
+            std::cout << terminal_text(text, true) << std::flush;
+            return;
+        }
+        const auto cols = tui_.term_cols();
+        std::string committed;
+        while (!text.empty()) {
+            const auto end = text.find('\n');
+            pending_.append(text.substr(0, end));
+            if (end == text.npos) break;
+            if (auto row = answer_.line(pending_, cols)) committed += *row + "\n";
+            pending_.clear();
+            text.remove_prefix(end + 1);
+        }
+        std::string preview;
+        if (!pending_.empty()) {
+            auto draft = answer_;
+            if (auto row = draft.line(pending_, cols, !finalizing_))
+                (finalizing_ ? committed : preview) += *row;
+            if (finalizing_) pending_.clear();
+        }
+        tui_.render_reply(committed, preview);
     }
 
     void emit_permanent_thinking_block() {
@@ -1747,7 +2069,7 @@ private:
         }
         if (body.empty()) return;
         std::cout << style_.dim() << "  [thinking]\n\n";
-        std::cout << format_message(body, tui_.term_cols());
+        std::cout << format_reply(body, tui_.term_cols(), TerminalStyle{});
         std::cout << style_.reset() << "\n\n";
         std::cout.flush();
     }
@@ -1837,7 +2159,8 @@ private:
 
     const TerminalStyle& style_;
     ChatTerminal& tui_;
-    MessageLayout answer_;
+    ReplyMarkdown answer_;
+    std::string pending_;
     bool show_thinking_;
     bool in_think_ = false;
     bool think_has_non_ws_ = false;
@@ -2197,14 +2520,20 @@ void run_chat_cli(const ChatCliConfig& initial_cfg, std::atomic_bool& cancel_req
                 }
                 std::ostringstream out;
                 if (!active().summary.empty()) {
-                    out << st.dim() << "[Summary] " << terminal_text(active().summary, true) << st.reset() << '\n';
+                    out << st.dim() << "[Summary]" << st.reset() << '\n'
+                        << (tui.interactive() ? format_reply(active().summary, tui.term_cols(), st)
+                                              : terminal_text(active().summary, true)) << '\n';
                 }
                 const std::size_t start = active().messages.size() - limit;
                 for (std::size_t i = start; i < active().messages.size(); ++i) {
                     const auto& m = active().messages[i];
                     out << (m.role == "user" ? st.cyan() : st.green()) << m.role
-                        << st.dim() << " (" << m.timestamp << "): " << st.reset()
-                        << terminal_text(m.content, true) << '\n';
+                        << st.dim() << " (" << m.timestamp << "):" << st.reset();
+                    if (tui.interactive())
+                        out << '\n' << (m.role == "assistant" ? format_reply(m.content, tui.term_cols(), st)
+                                                              : format_message(m.content, tui.term_cols()));
+                    else out << ' ' << terminal_text(m.content, true);
+                    out << '\n';
                 }
                 tui.print_permanent(out.str());
                 continue;
